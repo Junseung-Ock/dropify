@@ -35,6 +35,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -136,40 +137,43 @@ class StockLockPerformanceComparisonTest {
     }
 
     @Test
-    @DisplayName("비관적 락 vs Redis 사전 확인 + 분산 락 — 재고 소진 후 100 동시 요청 p50/p95 & 처리량 비교")
+    @DisplayName("비관적 락 vs Redis 사전 확인 + 분산 락 — 재고 소진 후 100 동시 요청 p50/p95 & 처리량 비교 (5회 중앙값)")
     void compareStockLockStrategies() throws InterruptedException {
+        int rounds = 5;
         int threadCount = 100;
 
-        // Strategy A: DB 비관적 락
-        // warmup으로 재고 소진 → 이후 100 스레드는 SELECT FOR UPDATE 큐에서 대기 후 실패
-        pessimisticLockProcessor.process(0L, mockRequest());
-        PerformanceResult resultA = runConcurrently(threadCount,
-                userId -> pessimisticLockProcessor.process(userId, mockRequest()));
+        // Strategy A: DB 비관적 락 — 5회 반복
+        // 재고 소진 후 100 스레드가 SELECT FOR UPDATE 큐에서 순차 대기 후 실패
+        List<RoundMetrics> metricsA = new ArrayList<>();
+        for (int r = 0; r < rounds; r++) {
+            if (r > 0) { cleanupAll(); prepareProduct(); }
+            pessimisticLockProcessor.process(0L, mockRequest());
+            metricsA.add(toRoundMetrics(runConcurrently(threadCount,
+                    userId -> pessimisticLockProcessor.process(userId, mockRequest()))));
+        }
 
-        resetData();
+        // Strategy B: Redis 사전 확인 + 분산 락 — 5회 반복
+        // 재고 소진 시 Redis stock:{productId} = "0" → 100 스레드 즉시 거절 (DB 미접근)
+        List<RoundMetrics> metricsB = new ArrayList<>();
+        for (int r = 0; r < rounds; r++) {
+            final int round = r;
+            cleanupAll(); prepareProduct();
+            placeOrderUseCaseImpl.execute(0L, mockRequest(), "warmup-" + round);
+            metricsB.add(toRoundMetrics(runConcurrently(threadCount,
+                    userId -> placeOrderUseCaseImpl.execute(userId, mockRequest(), "key-" + round + "-" + userId))));
+        }
 
-        // Strategy B: Redis 사전 확인 + 분산 락
-        // warmup 완료 시 Redis stock:{productId} = "0" 으로 설정됨
-        // → 이후 100 스레드는 Redis 확인 단계에서 즉시 실패 (DB 미접근)
-        placeOrderUseCaseImpl.execute(0L, mockRequest(), "warmup-key");
-        PerformanceResult resultB = runConcurrently(threadCount,
-                userId -> placeOrderUseCaseImpl.execute(userId, mockRequest(), "key-" + userId));
-
-        printComparison(resultA, resultB);
+        printComparison(medianOf(metricsA), medianOf(metricsB));
     }
 
-    private PlaceOrderRequest mockRequest() {
-        PlaceOrderRequest request = mock(PlaceOrderRequest.class);
-        when(request.getProductId()).thenReturn(productId);
-        when(request.getQuantity()).thenReturn(1);
-        return request;
-    }
-
-    private void resetData() {
+    private void cleanupAll() {
         paymentRepository.deleteAll();
         orderRepository.deleteAll();
         stockHistoryRepository.deleteAll();
         productRepository.deleteAll();
+    }
+
+    private void prepareProduct() {
         Product product = Product.builder()
                 .name("테스트 상품")
                 .price(10000L)
@@ -177,6 +181,13 @@ class StockLockPerformanceComparisonTest {
                 .build();
         productRepository.save(product);
         productId = product.getId();
+    }
+
+    private PlaceOrderRequest mockRequest() {
+        PlaceOrderRequest request = mock(PlaceOrderRequest.class);
+        when(request.getProductId()).thenReturn(productId);
+        when(request.getQuantity()).thenReturn(1);
+        return request;
     }
 
     private PerformanceResult runConcurrently(int threadCount, ThrowingConsumer<Long> task)
@@ -217,19 +228,32 @@ class StockLockPerformanceComparisonTest {
         return new PerformanceResult(durations, successCount.get(), failCount.get(), totalMs);
     }
 
-    private void printComparison(PerformanceResult a, PerformanceResult b) {
+    private RoundMetrics toRoundMetrics(PerformanceResult r) {
+        return new RoundMetrics(r.p50(), r.p95(), r.totalTimeMs(), r.successCount(), r.failCount());
+    }
+
+    private MedianMetrics medianOf(List<RoundMetrics> rounds) {
+        int mid = rounds.size() / 2;
+        long p50  = rounds.stream().map(RoundMetrics::p50).sorted().collect(Collectors.toList()).get(mid);
+        long p95  = rounds.stream().map(RoundMetrics::p95).sorted().collect(Collectors.toList()).get(mid);
+        long time = rounds.stream().map(RoundMetrics::totalTimeMs).sorted().collect(Collectors.toList()).get(mid);
+        int total = rounds.get(0).successCount() + rounds.get(0).failCount();
+        return new MedianMetrics(p50, p95, time, (double) total / time * 1000,
+                rounds.get(0).successCount(), rounds.get(0).failCount());
+    }
+
+    private void printComparison(MedianMetrics a, MedianMetrics b) {
         System.out.println();
-        System.out.println("=== 재고 락 전략 성능 비교 (재고 소진 후 100 동시 요청) ===");
-        System.out.printf("%-28s | %12s | %12s%n", "", "비관적 락", "Redis+분산락");
-        System.out.println("-".repeat(58));
+        System.out.println("=== 재고 락 전략 성능 비교 (재고 소진 후 100 동시 요청, 5회 중앙값) ===");
+        System.out.printf("%-28s | %12s | %12s%n", "", "비관적 락", "Redis 사전확인");
+        System.out.println("-".repeat(62));
         System.out.printf("%-28s | %11dms | %11dms%n", "p50 응답 시간", a.p50(), b.p50());
         System.out.printf("%-28s | %11dms | %11dms%n", "p95 응답 시간", a.p95(), b.p95());
         System.out.printf("%-28s | %12d | %12d%n",    "성공 건수",      a.successCount(), b.successCount());
         System.out.printf("%-28s | %12d | %12d%n",    "실패 건수",      a.failCount(),    b.failCount());
         System.out.printf("%-28s | %11dms | %11dms%n", "전체 소요 시간", a.totalTimeMs(), b.totalTimeMs());
-        System.out.printf("%-28s | %10.1f/s | %10.1f/s%n", "처리량 (req/s)",
-                a.throughput(), b.throughput());
-        System.out.println("=".repeat(58));
+        System.out.printf("%-28s | %10.1f/s | %10.1f/s%n", "처리량 (req/s)", a.throughput(), b.throughput());
+        System.out.println("=".repeat(62));
         System.out.println();
     }
 
@@ -246,6 +270,11 @@ class StockLockPerformanceComparisonTest {
             return sorted.get(Math.max(0, Math.min(idx, sorted.size() - 1)));
         }
     }
+
+    record RoundMetrics(long p50, long p95, long totalTimeMs, int successCount, int failCount) {}
+
+    record MedianMetrics(long p50, long p95, long totalTimeMs, double throughput,
+                         int successCount, int failCount) {}
 
     @FunctionalInterface
     interface ThrowingConsumer<T> {
